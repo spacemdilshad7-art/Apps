@@ -1,0 +1,6 @@
+{
+  "name": "Expense Manager",
+  "description": "Offline-first personal expense manager and Udhaar Khata ledger with Hindi & English support, Room database, charts, PDF/Excel reports, PIN lock, and Google Drive backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

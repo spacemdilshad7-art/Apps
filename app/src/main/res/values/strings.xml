@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Expense Manager</string>
+    <string name="tab_self_expenses">Self Expenses</string>
+    <string name="tab_udhaar_khata">Udhaar Khata</string>
+    <string name="tab_total_transactions">Total</string>
+    <string name="tab_settings">Settings</string>
+</resources>
