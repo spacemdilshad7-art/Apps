@@ -46,28 +46,47 @@ data class BillOcrResult(
 
 /**
  * Pure, deterministic parser extracting structured financial fields from OCR text
- * (supports English and Hindi keywords, disambiguates invoice totals vs subtotals/taxes).
+ * (supports English and Hindi keywords, UPI screenshots, and status bar noise filtering).
  */
 object BillTextParser {
 
-    private val amountRegex = Regex("""(?:₹|rs\.?|inr|\$)?\s*(\d{1,3}(?:,\d{2,3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)""", RegexOption.IGNORE_CASE)
-    private val billNoRegex = Regex("""(?:bill|invoice|inv|receipt|rcpt|ref|utr|txn|slip|बिल|रसीद)\s*(?:no\.?|number|#|:|नं\.?|संख्या)?\s*[:\-]?\s*([A-Za-z0-9\-/]{3,24})""", RegexOption.IGNORE_CASE)
+    private val amountRegex = Regex("""(?:₹|rs\.?|inr|\$)?\s*(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,3})?|\d+(?:\.\d{1,3})?)""", RegexOption.IGNORE_CASE)
+    private val billNoRegex = Regex("""(?:bill|invoice|inv|receipt|rcpt|upi\s*ref|ref|utr|txn|slip|बिल|रसीद)\s*(?:no\.?|number|#|:|नं\.?|संख्या)?\s*[:\-]?\s*([A-Za-z0-9\-/]{3,24})""", RegexOption.IGNORE_CASE)
     private val dateNumericRegex = Regex("""\b(\d{1,2})[\-/.\s](\d{1,2})[\-/.\s](\d{2,4})\b""")
     private val dateIsoRegex = Regex("""\b(\d{4})[\-/](\d{1,2})[\-/](\d{1,2})\b""")
     private val dateWordRegex = Regex("""\b(\d{1,2})[\-\s]+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\-,\s]+(\d{2,4})\b""", RegexOption.IGNORE_CASE)
-    private val timeRegex = Regex("""\b(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?\b""", RegexOption.IGNORE_CASE)
+    private val timeAmPmRegex = Regex("""\b(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)\b""", RegexOption.IGNORE_CASE)
+    private val time24Regex = Regex("""\b(\d{1,2}):(\d{2})(?::\d{2})?\b""")
+    private val statusNetRegex = Regex("""\b(volte|vo5g|5g\+|5g|4g|lte)\b""", RegexOption.IGNORE_CASE)
+
+    private fun isStatusBarNoise(line: String): Boolean {
+        val lower = line.lowercase(Locale.ENGLISH)
+        if (listOf("kb/s", "mb/s", "vo!", "unselect all").any { lower.contains(it) }) return true
+        if (statusNetRegex.containsMatchIn(lower)) return true
+        if (lower.matches(Regex("""^\d{1,2}:\d{2}\s*[0-9oq©®@•|!,.\-_\s]*$"""))) return true
+        if (lower.matches(Regex(""".*\b\d{1,3}%\s*$""")) && line.length < 30 &&
+            listOf("gst", "tax", "vat", "disc", "off", "cashback", "fee", "interest").none { lower.contains(it) }) return true
+        return false
+    }
 
     fun parse(rawText: String, transactionType: String = "EXPENSE"): BillOcrResult {
-        val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() && !isStatusBarNoise(it) }
         if (lines.isEmpty()) return BillOcrResult()
+        val cleanText = lines.joinToString("\n")
 
-        val (merchant, merchantConf) = extractMerchant(lines)
-        val (billNo, billConf) = extractBillNumber(rawText)
-        val (dateMillis, dateConf, hasTime) = extractDateAndTime(rawText)
-        val (totalPaise, totalConf) = extractTotalAmount(lines, transactionType)
+        val (merchant, merchantConf) = extractMerchant(lines, transactionType)
+        val (billNo, billConf) = extractBillNumber(cleanText)
+        val (dateMillis, dateConf, hasTime) = extractDateAndTime(cleanText)
+        val wordsPaise = parseAmountInWords(cleanText)
+        val (parsedPaise, parsedConf) = extractTotalAmount(lines, transactionType)
+        val (totalPaise, totalConf) = if (wordsPaise != null) {
+            wordsPaise to OcrConfidence.HIGH
+        } else {
+            parsedPaise to parsedConf
+        }
         val taxPaise = extractTaxAmount(lines)
-        val paymentMethod = extractPaymentMethod(rawText)
-        val categoryId = suggestCategory(rawText, merchant, transactionType)
+        val paymentMethod = extractPaymentMethod(cleanText)
+        val categoryId = suggestCategory(cleanText, merchant, transactionType)
         val itemDetails = extractItemSummary(lines)
 
         val description = buildString {
@@ -106,15 +125,81 @@ object BillTextParser {
         )
     }
 
-    private fun extractMerchant(lines: List<String>): Pair<String, OcrConfidence> {
+    private fun wordsToNumber(words: List<String>): Long? {
+        val units = mapOf(
+            "zero" to 0L, "one" to 1L, "two" to 2L, "three" to 3L, "four" to 4L,
+            "five" to 5L, "six" to 6L, "seven" to 7L, "eight" to 8L, "nine" to 9L,
+            "ten" to 10L, "eleven" to 11L, "twelve" to 12L, "thirteen" to 13L,
+            "fourteen" to 14L, "fifteen" to 15L, "sixteen" to 16L, "seventeen" to 17L,
+            "eighteen" to 18L, "nineteen" to 19L, "twenty" to 20L, "thirty" to 30L,
+            "forty" to 40L, "fourty" to 40L, "fifty" to 50L, "sixty" to 60L,
+            "seventy" to 70L, "eighty" to 80L, "ninety" to 90L
+        )
+        var total = 0L
+        var current = 0L
+        var matchedAny = false
+        for (w in words) {
+            when {
+                w == "and" || w.isBlank() -> continue
+                units.containsKey(w) -> { current += units[w]!!; matchedAny = true }
+                w == "hundred" -> { current = (if (current == 0L) 1L else current) * 100L; matchedAny = true }
+                w == "thousand" -> { total += (if (current == 0L) 1L else current) * 1_000L; current = 0L; matchedAny = true }
+                w == "lakh" || w == "lac" || w == "lakhs" -> { total += (if (current == 0L) 1L else current) * 100_000L; current = 0L; matchedAny = true }
+                w == "crore" || w == "crores" -> { total += (if (current == 0L) 1L else current) * 10_000_000L; current = 0L; matchedAny = true }
+                else -> return null
+            }
+        }
+        return if (matchedAny) total + current else null
+    }
+
+    private fun parseAmountInWords(text: String): Long? {
+        val flat = text.replace('\n', ' ').replace(Regex("""\s+"""), " ")
+        val match = Regex("""(?:rupees|rs\.?|inr)\s+([a-z\s\-]+?)\s+only\b""", RegexOption.IGNORE_CASE).find(flat)
+            ?: return null
+        val phrase = match.groupValues[1].lowercase(Locale.ENGLISH).replace('-', ' ').trim()
+        val tokens = phrase.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return null
+        val paiseIdx = tokens.indexOfFirst { it == "paise" || it == "paisa" }
+        return if (paiseIdx >= 0) {
+            val beforePaise = tokens.subList(0, paiseIdx)
+            val lastAnd = beforePaise.lastIndexOf("and")
+            val rupees = if (lastAnd > 0) wordsToNumber(beforePaise.subList(0, lastAnd)) ?: return null else 0L
+            val paiseTokens = if (lastAnd >= 0) beforePaise.subList(lastAnd + 1, beforePaise.size) else beforePaise
+            val paise = wordsToNumber(paiseTokens) ?: return null
+            if (paise !in 0L..99L) null else (rupees * 100L + paise).takeIf { it > 0L }
+        } else {
+            val rupees = wordsToNumber(tokens) ?: return null
+            if (rupees > 0L) rupees * 100L else null
+        }
+    }
+
+    private fun extractMerchant(lines: List<String>, transactionType: String): Pair<String, OcrConfidence> {
+        val targetLabels = if (transactionType == "INCOME") {
+            listOf("from", "received from", "paid by", "sender")
+        } else {
+            listOf("to", "paid to", "sent to", "merchant")
+        }
+        for (i in lines.indices) {
+            val lower = lines[i].lowercase(Locale.ENGLISH).trimEnd(':', ' ')
+            if (targetLabels.any { lower == it } && i + 1 < lines.size) {
+                val next = lines[i + 1].trim(' ', ':', '•', '✓', '✔', '|')
+                if (next.length in 2..48 && next.any { it.isLetter() }) {
+                    return next to OcrConfidence.HIGH
+                }
+            }
+        }
+
         val skipWords = listOf(
             "tax invoice", "cash memo", "receipt", "welcome", "gstin", "duplicate",
             "original", "phone", "tel:", "mob:", "date", "bill no", "invoice no", "page ",
+            "money received", "payment successful", "transaction successful", "share", "help",
+            "amount", "rupees", "remarks", "edit", "view history", "upi id", "done",
             "सत्यमेव", "रसीद", "बिल"
         )
-        val candidate = lines.take(6).firstOrNull { line ->
+        val candidate = lines.take(10).firstOrNull { line ->
             val lower = line.lowercase(Locale.ENGLISH)
             line.length in 3..48 &&
+                lower != "pay" &&
                 skipWords.none { lower.contains(it) } &&
                 line.any { it.isLetter() } &&
                 !lower.matches(Regex("""^[\d\s/\-:.,₹]+$"""))
@@ -127,15 +212,14 @@ object BillTextParser {
     }
 
     private fun extractBillNumber(text: String): Pair<String, OcrConfidence> {
-        val match = billNoRegex.find(text)
-        val raw = match?.groupValues?.getOrNull(1)?.trim()
-        return if (!raw.isNullOrBlank() && raw.any { it.isDigit() }) {
-            raw to OcrConfidence.HIGH
-        } else if (!raw.isNullOrBlank()) {
-            raw to OcrConfidence.LOW
-        } else {
-            "" to OcrConfidence.NONE
+        val matches = billNoRegex.findAll(text).toList()
+        for (match in matches) {
+            val raw = match.groupValues.getOrNull(1)?.trim() ?: continue
+            if (raw.count { it.isDigit() } >= 3) {
+                return raw to OcrConfidence.HIGH
+            }
         }
+        return "" to OcrConfidence.NONE
     }
 
     private fun extractDateAndTime(text: String): Triple<Long?, OcrConfidence, Boolean> {
@@ -187,11 +271,11 @@ object BillTextParser {
         }
 
         var hasTime = false
-        val timeMatch = timeRegex.find(text)
+        val timeMatch = timeAmPmRegex.find(text) ?: time24Regex.find(text)
         if (timeMatch != null && parsedCal != null) {
             var hour = timeMatch.groupValues[1].toIntOrNull() ?: 0
             val minute = timeMatch.groupValues[2].toIntOrNull() ?: 0
-            val amPm = timeMatch.groupValues[3].lowercase(Locale.ENGLISH)
+            val amPm = timeMatch.groupValues.getOrNull(3)?.lowercase(Locale.ENGLISH) ?: ""
             if (hour in 0..23 && minute in 0..59) {
                 if (amPm == "pm" && hour < 12) hour += 12
                 if (amPm == "am" && hour == 12) hour = 0
@@ -223,40 +307,43 @@ object BillTextParser {
         val negativeWords = listOf(
             "subtotal", "sub total", "sub-total", "cgst", "sgst", "igst", "gst", "vat",
             "tax", "discount", "round off", "rounding", "qty", "rate", "mrp", "change",
-            "phone", "mobile", "pin", "gstin", "invoice", "bill no", "deduction", "pf ", "tds"
+            "phone", "mobile", "pin", "gstin", "invoice", "bill no", "deduction", "pf ", "tds",
+            "upi id", "ref no", "utr", "bank -", "a/c"
         )
 
         lines.forEachIndexed { idx, line ->
             val lower = line.lowercase(Locale.ENGLISH)
-            // Skip lines that look like pure phone numbers / GSTIN / dates without money keyword
-            if (lower.contains("gstin") || lower.contains("phone") || lower.contains("mob:")) return@forEachIndexed
+            if (lower.contains("gstin") || lower.contains("phone") || lower.contains("mob:") || lower.contains("upi id") || lower.contains("ref no")) return@forEachIndexed
 
+            val prevLower = if (idx > 0) lines[idx - 1].lowercase(Locale.ENGLISH).trimEnd(':', ' ') else ""
             var baseScore = 0
             if (highPositive.any { lower.contains(it) }) baseScore += 14
             else if (mediumPositive.any { lower.contains(it) }) baseScore += 6
+
+            if (prevLower in listOf("amount", "total", "total amount", "amount paid", "amount received", "paid", "money received")) {
+                baseScore += 16
+            }
 
             if (negativeWords.any { lower.contains(it) } && !highPositive.any { lower.contains(it) }) {
                 baseScore -= 10
             }
             if (line.contains("₹") || lower.contains("rs.") || lower.contains("inr")) {
-                baseScore += 3
-            }
-            if (idx > lines.size / 2) {
-                baseScore += 1 // Totals normally appear in lower half of receipt
+                baseScore += 6
             }
             if (transactionType == "INCOME" && (lower.contains("net pay") || lower.contains("credited") || lower.contains("received"))) {
                 baseScore += 6
             }
 
-            // Use the last numeric value on the line (amounts are usually right-aligned)
             val matches = amountRegex.findAll(line).toList()
-            val lastMatch = matches.lastOrNull() ?: return@forEachIndexed
-            val cleaned = lastMatch.groupValues[1].replace(",", "")
+            val match = matches.firstOrNull { it.value.contains("₹") }
+                ?: matches.lastOrNull { it.value.contains(".") }
+                ?: matches.lastOrNull()
+                ?: return@forEachIndexed
+            val cleaned = match.groupValues[1].replace(",", "")
             val value = cleaned.toDoubleOrNull() ?: return@forEachIndexed
-            // Reject implausible tiny integers without money label or huge IDs (> 10 crore)
             if (value <= 0.0 || value > 100_000_000.0) return@forEachIndexed
             if (value > 100_000 && !line.contains("₹") && baseScore < 6) return@forEachIndexed
-            if (cleaned.length >= 10 && !cleaned.contains(".")) return@forEachIndexed // phone number guard
+            if (cleaned.length >= 10 && !cleaned.contains(".")) return@forEachIndexed
 
             val paise = (value * 100.0).roundToLong()
             candidates.add(ScoredAmount(paise, baseScore, idx))
@@ -324,147 +411,4 @@ object BillTextParser {
             }
         }
         return when {
-            listOf("petrol", "diesel", "fuel", "hpcl", "bpcl", "iocl", "indian oil", "bharat petroleum", "cng", "पेट्रोल", "डीजल").any { blob.contains(it) } -> "cat_fuel"
-            listOf("restaurant", "cafe", "hotel", "swiggy", "zomato", "food", "bakery", "pizza", "biryani", "भोजन", "रेस्तरां").any { blob.contains(it) } -> "cat_food"
-            listOf("pharmacy", "medical", "hospital", "clinic", "apollo", "medicine", "pathology", "दवा", "अस्पताल", "मेडिकल").any { blob.contains(it) } -> "cat_medical"
-            listOf("electricity", "power", "discom", "bses", "uppcl", "tata power", "bijli", "बिजली").any { blob.contains(it) } -> "cat_electricity"
-            listOf("recharge", "jio", "airtel", "vi ", "vodafone", "bsnl", "mobile", "रिचार्ज").any { blob.contains(it) } -> "cat_mobile"
-            listOf("broadband", "internet", "wifi", "fiber", "act fibernet", "इंटरनेट").any { blob.contains(it) } -> "cat_internet"
-            listOf("uber", "ola", "metro", "irctc", "train", "bus", "flight", "ticket", "यात्रा").any { blob.contains(it) } -> "cat_travel"
-            listOf("rent", "landlord", "lease", "किराया").any { blob.contains(it) } -> "cat_rent"
-            listOf("emi", "loan", "instalment", "installment", "ईएमआई", "लोन").any { blob.contains(it) } -> "cat_emi"
-            listOf("school", "college", "tuition", "books", "education", "fee", "शिक्षा", "फीस").any { blob.contains(it) } -> "cat_education"
-            listOf("grocery", "kirana", "supermarket", "dmart", "bigbasket", "milk", "vegetable", "घरेलू", "किराना").any { blob.contains(it) } -> "cat_household"
-            listOf("amazon", "flipkart", "myntra", "mall", "store", "shopping", "fashion", "खरीदारी").any { blob.contains(it) } -> "cat_shopping"
-            else -> "cat_other_expense"
-        }
-    }
-
-    private fun extractItemSummary(lines: List<String>): String {
-        val itemLines = lines.filter { line ->
-            val lower = line.lowercase(Locale.ENGLISH)
-            line.length in 5..52 &&
-                amountRegex.containsMatchIn(line) &&
-                listOf("total", "subtotal", "gst", "cgst", "sgst", "date", "bill no", "phone", "invoice", "kul").none { lower.contains(it) }
-        }
-        return itemLines.take(4).joinToString("; ")
-    }
-}
-
-/**
- * Offline on-device OCR engine using Google ML Kit (Latin + Devanagari/Hindi)
- * supporting JPG/PNG images and multi-page PDF documents.
- */
-object BillOcrEngine {
-
-    suspend fun extractFromFile(
-        context: Context,
-        file: File,
-        mimeType: String,
-        transactionType: String
-    ): BillOcrResult = withContext(Dispatchers.IO) {
-        try {
-            val bitmaps = if (mimeType.contains("pdf", ignoreCase = true) || file.extension.equals("pdf", true)) {
-                renderPdfPages(file, maxPages = 3)
-            } else {
-                listOfNotNull(decodeScaledBitmap(file))
-            }
-            if (bitmaps.isEmpty()) return@withContext BillOcrResult()
-
-            val combinedText = StringBuilder()
-            for (bmp in bitmaps) {
-                val latin = recognizeWithLatin(bmp)
-                val devanagari = recognizeWithDevanagari(bmp)
-                if (latin.isNotBlank()) combinedText.appendLine(latin)
-                // Append Devanagari text if it contains non-ASCII Hindi characters
-                if (devanagari.any { it.code in 0x0900..0x097F }) {
-                    combinedText.appendLine(devanagari)
-                }
-                bmp.recycle()
-            }
-            BillTextParser.parse(combinedText.toString(), transactionType)
-        } catch (_: Exception) {
-            BillOcrResult()
-        }
-    }
-
-    private fun decodeScaledBitmap(file: File): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        var sample = 1
-        while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) {
-            sample *= 2
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val raw = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
-        return try {
-            val exif = ExifInterface(file.absolutePath)
-            val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            val degrees = when (orientation) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                else -> 0f
-            }
-            if (degrees == 0f) raw else {
-                val matrix = Matrix().apply { postRotate(degrees) }
-                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true).also {
-                    if (it != raw) raw.recycle()
-                }
-            }
-        } catch (_: Exception) {
-            raw
-        }
-    }
-
-    private fun renderPdfPages(file: File, maxPages: Int): List<Bitmap> {
-        val bitmaps = mutableListOf<Bitmap>()
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            PdfRenderer(pfd).use { renderer ->
-                val count = minOf(renderer.pageCount, maxPages)
-                for (i in 0 until count) {
-                    renderer.openPage(i).use { page ->
-                        val scale = (1400f / page.width.coerceAtLeast(1)).coerceIn(1f, 2.5f)
-                        val w = (page.width * scale).toInt()
-                        val h = (page.height * scale).toInt()
-                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        bmp.eraseColor(android.graphics.Color.WHITE)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        bitmaps.add(bmp)
-                    }
-                }
-            }
-        }
-        return bitmaps
-    }
-
-    private suspend fun recognizeWithLatin(bitmap: Bitmap): String =
-        suspendCancellableCoroutine { cont ->
-            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            val image = InputImage.fromBitmap(bitmap, 0)
-            recognizer.process(image)
-                .addOnSuccessListener { result ->
-                    recognizer.close()
-                    if (cont.isActive) cont.resume(result.text)
-                }
-                .addOnFailureListener {
-                    recognizer.close()
-                    if (cont.isActive) cont.resume("")
-                }
-        }
-
-    private suspend fun recognizeWithDevanagari(bitmap: Bitmap): String =
-        suspendCancellableCoroutine { cont ->
-            val recognizer = TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
-            val image = InputImage.fromBitmap(bitmap, 0)
-            recognizer.process(image)
-                .addOnSuccessListener { result ->
-                    recognizer.close()
-                    if (cont.isActive) cont.resume(result.text)
-                }
-                .addOnFailureListener {
-                    recognizer.close()
-                    if (cont.isActive) cont.resume("")
-                }
-        }
-}
+            listOf("petrol", "diesel", "fuel", "hpcl", "bpcl", "iocl", "indian oil", "bharat petroleum", "cng", "पेट्रोल", "डीजल").any { blob.contains(it) } -> "cat_fue
